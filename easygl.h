@@ -1,5 +1,5 @@
 #ifndef EASYGL_H
-#define EASYGL_H 20261114
+#define EASYGL_H 20261207
 
 /* =====================================================================
  * easygl.h - EasyX compatible drawing library implemented on OpenGL.
@@ -32,6 +32,24 @@
  *
  * Single translation unit: every helper is static, so include this file in
  * exactly one .c file (same rule as the original easygl.h).
+ *
+ * Revision 20261207 (two state-cache sentinels that leaked into draws)
+ *
+ *   - glend() parks every per-command setter cache at an invalid sentinel
+ *     (-1, 0xFFFFFFFF, 1e30...) so the next real setter re-arms.  gxEndCmd()
+ *     copied those sentinels straight into any command queued between the
+ *     glend() and the next setter call.  The most visible victim was alpha:
+ *     -1 uploaded as uAlpha made GX_FS multiply colour by a negative value
+ *     (clamped to 0), so a whole HUD drawn right after a caller's
+ *     glbegin/glend pair vanished.  gxEndCmd() now falls back to the idle
+ *     level (g_gx_alpha) when g_gx_curAlpha < 0.
+ *   - The same leak hit the image filter: a -1 cache read as truthy picked
+ *     LINEAR regardless of the idle g_gx_imgFilter.  It now falls back to
+ *     g_gx_imgFilter.  rop / blend / tex / useTex / pattern already have
+ *     value-based fallbacks (e.g. gxRop2Fix(-1) -> R2_COPYPEN).
+ *   - No API or behaviour change for correct callers; only the sentinel
+ *     leak is closed.  Version is carried by EASYGL_H, EASYGL_VER and
+ *     EASYGL_VERSION.
  *
  * Revision 20261114 (a clean pass from the static analyser)
  *
@@ -1061,8 +1079,8 @@
  * byte, a setalpha() level, a window opacity - is a transparency.
  */
 
-#define EASYGL_VER      20261114
-#define EASYGL_VERSION  "20261114"
+#define EASYGL_VER      20261207
+#define EASYGL_VERSION  "20261207"
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS 1
@@ -2855,14 +2873,31 @@ static void gxEndCmd(void) {
         c.tex = g_gx_curTex;
         c.useTex = g_gx_curUseTex;
         c.rop = g_gx_curRop;
-        c.alpha = g_gx_curAlpha;
+        /* Build 486 - glend() sets every cached setter to an invalid
+         * sentinel (-1) so the next real setter re-arms, but nothing
+         * restores the cache to the IDLE value until gxFlush() ends.
+         * A command queued right after a glbegin/glend pair (the HUD,
+         * after cliGradePass's pair) therefore captured alpha = -1;
+         * gxFlush uploaded uAlpha=-1 and GX_FS multiplied the colour by
+         * a negative alpha -> clamped to 0 -> the entire HUD vanished.
+         * The sentinel must never leak into a command: fall back to the
+         * last setalpha() level, which is the idle value the invariant
+         * at the end of gxFlush() uses.  Fixes all glbegin/glend callers
+         * (grade AND bloom), keeps MSAA and needs no client workaround. */
+        c.alpha = (g_gx_curAlpha >= 0.f) ? g_gx_curAlpha : g_gx_alpha;
         c.psx = g_gx_curPatSx;
         c.psy = g_gx_curPatSy;
         c.pox = g_gx_curPatOx;
         c.poy = g_gx_curPatOy;
         c.tile = g_gx_curPatTile;
         c.blend = g_gx_curBlend;
-        c.filter = g_gx_curFilter;
+        /* Build 486 - same sentinel leak as alpha above: glend() parks
+         * g_gx_curFilter at -1, and -1 is truthy so gxFlush's
+         * "c->filter ? LINEAR : NEAREST" picked LINEAR regardless of the
+         * idle g_gx_imgFilter (which defaults to NEAREST).  A putimage()
+         * queued right after a glbegin/glend pair therefore sampled with
+         * the wrong filter.  Fall back to the idle value. */
+        c.filter = (g_gx_curFilter >= 0) ? g_gx_curFilter : g_gx_imgFilter;
         c.vertA = g_gx_curVertA;
         c.mixMode = g_gx_curMixMode;
         c.mixW = g_gx_curMixW;
@@ -7645,6 +7680,78 @@ static void gxPutImage8(int dx, int dy, int dw, int dh, const IMAGE* img, int sx
     gxPutImage(dx, dy, dw, dh, img, sx, sy, rop);
 }
 
+/* Build 401 - a SUB-PIXEL blit.
+ *
+ * putimage() takes integer coordinates, so an image asked for at
+ * x = 100.6 landed on 100.  Two neighbours whose origins differ by a
+ * whole renderSize then disagreed about where they meet by the
+ * fractional part: one covered 100..171, the other started at 172, and
+ * the pixel in between kept whichever colour the draw order put there
+ * last.  That is the one-pixel crack on one frame and the one-pixel
+ * bleed on the next, and no amount of overlap can fix it without
+ * painting one picture into the other.
+ *
+ * This is putimage's own path - whole image, whole texture, same size -
+ * with a double origin, so two adjacent images meet exactly where the
+ * arithmetic says they do.  Used by the terrain blit. */
+static void gxPutImageF(double dx, double dy, const IMAGE* img) {
+    float w, h;
+    if (!gxImageOk(img) || !g_gx_glReady) return;
+    w = (float)((img->logW > 0) ? img->logW : img->width);
+    h = (float)((img->logH > 0) ? img->logH : img->height);
+    if (!(w > 0.f) || !(h > 0.f)) return;
+    gxSetRop(R2_COPYPEN);
+    gxSetTex(img->tex, 2);
+    gxQuadTex((float)dx, (float)dy, (float)dx + w, (float)dy + h,
+              0.f, 1.f, 1.f, 0.f, WHITE);
+    gxSetRop(g_gx_rop2);
+    gxCheckFlush();
+}
+/* The public spelling.  A separate name from putimage() on purpose:
+ * putimage() picks its overload by ARGUMENT COUNT in C, so a double
+ * origin would silently go through the int one and land on the pixel
+ * grid again. */
+static void putimagef(double dx, double dy, const IMAGE* img) {
+    gxPutImageF(dx, dy, img);
+}
+
+/* Build 415 - a blit with an EXPLICIT SOURCE RECTANGLE.
+ *
+ * putimage() derives the source rect from the destination size ("the
+ * piece of the picture you draw is the piece you read"), which makes it
+ * impossible to draw one CELL of a texture atlas: the cell is 128 source
+ * pixels shown at, say, 40 logical ones, and putimage would read 40.
+ * This takes the source rect and the destination rect separately, so a
+ * whole atlas can be bound once and every tile read out of its own cell.
+ *
+ * Same path as gxPutImage(): whole command, R2_COPYPEN, WHITE tint - it
+ * only differs in where u0..v1 come from. */
+static void gxPutImageSub(double dx, double dy, double dw, double dh,
+                          const IMAGE* src, int sx, int sy, int sw, int sh) {
+    float u0, u1, v0, v1;
+    if (!gxImageOk(src) || !g_gx_glReady) return;
+    if (dw <= 0 || dh <= 0) return;
+    if (sx < 0) sx = 0;
+    if (sy < 0) sy = 0;
+    if (sw > src->width  - sx) sw = src->width  - sx;
+    if (sh > src->height - sy) sh = src->height - sy;
+    if (sw < 1 || sh < 1) return;
+    u0 = (float)sx / (float)src->width;
+    u1 = (float)(sx + sw) / (float)src->width;
+    v0 = 1.f - (float)sy / (float)src->height;
+    v1 = 1.f - (float)(sy + sh) / (float)src->height;
+    gxSetRop(R2_COPYPEN);
+    gxSetTex(src->tex, 2);
+    gxQuadTex((float)dx, (float)dy, (float)(dx + dw), (float)(dy + dh),
+              u0, v0, u1, v1, WHITE);
+    gxSetRop(g_gx_rop2);
+    gxCheckFlush();
+}
+static void putimagesub(double dx, double dy, double dw, double dh,
+                        const IMAGE* img, int sx, int sy, int sw, int sh) {
+    gxPutImageSub(dx, dy, dw, dh, img, sx, sy, sw, sh);
+}
+
 /*======================================================================
  * 13. Working image
  *====================================================================*/
@@ -9073,6 +9180,22 @@ static void gxPresent(void) {
             glUniform1f(g_gx_postTime, (float)(GetTickCount() - postT0) * 0.001f);
     } else {
         glUniformMatrix4fv(g_gx_uProj, 1, GL_FALSE, ident);
+        /* Changelog (v20261010, ~line 940) promises the blit forces these
+         * but the code never did.  g_gx_prog's uAlpha / uNoBlend / uMixMode
+         * are set per primitive by queued commands, so the LAST command of
+         * the frame leaves them at whatever it used (e.g. a translucent
+         * sprite drawn at alpha<128, or a non-COPYPEN rop setting
+         * uNoBlend=1).  gxPresent draws this full-screen quad with the SAME
+         * program and inherited those values: uNoBlend=1 with c.a<0.5
+         * discards pixels (GX_FS line ~2424) and uAlpha<1 dims the whole
+         * frame.  Re-settling the view/crop in the same frame (the minimap
+         * M-key animation, setcliprect+clearcliprgn) changed the last
+         * command and made it black or offset with the world colour grade
+         * on, and fine with it off.  Force the identity values here. */
+        glUniform1f(g_gx_uAlpha, 1.f);
+        glUniform1i(g_gx_uNoBlend, 0);
+        glUniform1i(g_gx_uMixMode, 0);
+        glUniform1i(g_gx_uVertA, 0);
     }
     glBindBuffer(GL_ARRAY_BUFFER, g_gx_blitVbo);
     glEnableVertexAttribArray(0);
