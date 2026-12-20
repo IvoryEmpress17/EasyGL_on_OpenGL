@@ -1,5 +1,5 @@
 #ifndef EASYGL_H
-#define EASYGL_H 20261207
+#define EASYGL_H 20261216
 
 /* =====================================================================
  * easygl.h - EasyX compatible drawing library implemented on OpenGL.
@@ -32,6 +32,30 @@
  *
  * Single translation unit: every helper is static, so include this file in
  * exactly one .c file (same rule as the original easygl.h).
+ *
+ * Revision 20261216 (the last blit without a self-draw guard)
+ *
+ *   - putimagef() was putimage()'s whole-image path with a fractional
+ *     origin.  Like putimage() and putimagesub() it sampled an IMAGE's
+ *     texture, but unlike them it had no self-draw guard: with
+ *     SetWorkingImage(&img) selecting that same IMAGE it bound one texture
+ *     as both FBO attachment and sampler (undefined pixels).  It now
+ *     reads through a copy, the way the other blits do.
+ *   - No API or behaviour change for callers that blit a different IMAGE.
+ *     Version is carried by EASYGL_H, EASYGL_VER and EASYGL_VERSION.
+ *
+ * Revision 20261215 (a self-draw the sub-rect blit did not guard)
+ *
+ *   - putimagesub() bound the source IMAGE as both the framebuffer
+ *     attachment and the sampler when SetWorkingImage() had selected that
+ *     same IMAGE, which is a GL feedback loop: undefined pixels, usually
+ *     garbage or a solid block.  putimage() has read through a temporary
+ *     copy in that case for a long time; the explicit-source-rectangle
+ *     spelling was added later and never got the same guard.  It now
+ *     clips against the copy exactly as putimage() does, and destroys the
+ *     copy on every exit path.
+ *   - No API or behaviour change for callers that blit a different IMAGE.
+ *     Version is carried by EASYGL_H, EASYGL_VER and EASYGL_VERSION.
  *
  * Revision 20261207 (two state-cache sentinels that leaked into draws)
  *
@@ -1079,8 +1103,8 @@
  * byte, a setalpha() level, a window opacity - is a transparency.
  */
 
-#define EASYGL_VER      20261207
-#define EASYGL_VERSION  "20261207"
+#define EASYGL_VER      20261216
+#define EASYGL_VERSION  "20261216"
 
 #ifndef _CRT_SECURE_NO_WARNINGS
 #define _CRT_SECURE_NO_WARNINGS 1
@@ -7696,16 +7720,38 @@ static void gxPutImage8(int dx, int dy, int dw, int dh, const IMAGE* img, int sx
  * arithmetic says they do.  Used by the terrain blit. */
 static void gxPutImageF(double dx, double dy, const IMAGE* img) {
     float w, h;
+    IMAGE  copy;                 /* only when dst and src are the same */
+    const IMAGE* realSrc = img;
     if (!gxImageOk(img) || !g_gx_glReady) return;
-    w = (float)((img->logW > 0) ? img->logW : img->width);
-    h = (float)((img->logH > 0) ? img->logH : img->height);
-    if (!(w > 0.f) || !(h > 0.f)) return;
+    /* Build 20261216 - putimagef() is putimage's whole-image path with a
+     * fractional origin, and it was the last blit without a self-draw
+     * guard.  SetWorkingImage(&img) followed by putimagef(..., &img) binds
+     * the same texture as both FBO attachment and sampler: undefined
+     * pixels, in practice a solid block or garbage.  putimage(),
+     * putimagesub(), rotateimage() and flipimage() all read through a copy
+     * here; this one now does too. */
+    if (g_gx_target && g_gx_target->fbo == realSrc->fbo) {
+        memset(&copy, 0, sizeof(copy));
+        gxGetImageFrom(&copy, realSrc->fbo, realSrc->width, realSrc->height,
+                       0, 0, realSrc->width, realSrc->height);
+        if (!gxImageOk(&copy)) return;
+        copy.logW = (realSrc->logW > 0) ? realSrc->logW : realSrc->width;
+        copy.logH = (realSrc->logH > 0) ? realSrc->logH : realSrc->height;
+        realSrc = &copy;
+    }
+    w = (float)((realSrc->logW > 0) ? realSrc->logW : realSrc->width);
+    h = (float)((realSrc->logH > 0) ? realSrc->logH : realSrc->height);
+    if (!(w > 0.f) || !(h > 0.f)) {
+        if (realSrc != img) gxImageDestroy(&copy);
+        return;
+    }
     gxSetRop(R2_COPYPEN);
-    gxSetTex(img->tex, 2);
+    gxSetTex(realSrc->tex, 2);
     gxQuadTex((float)dx, (float)dy, (float)dx + w, (float)dy + h,
               0.f, 1.f, 1.f, 0.f, WHITE);
     gxSetRop(g_gx_rop2);
     gxCheckFlush();
+    if (realSrc != img) gxImageDestroy(&copy);
 }
 /* The public spelling.  A separate name from putimage() on purpose:
  * putimage() picks its overload by ARGUMENT COUNT in C, so a double
@@ -7729,23 +7775,49 @@ static void putimagef(double dx, double dy, const IMAGE* img) {
 static void gxPutImageSub(double dx, double dy, double dw, double dh,
                           const IMAGE* src, int sx, int sy, int sw, int sh) {
     float u0, u1, v0, v1;
+    IMAGE  copy;                 /* only when dst and src are the same */
+    const IMAGE* realSrc = src;
     if (!gxImageOk(src) || !g_gx_glReady) return;
     if (dw <= 0 || dh <= 0) return;
+    /* Build 20261215 - putimagesub() had no self-draw guard.  When
+     * SetWorkingImage(&img) selected the source and a sub-rect of that same
+     * IMAGE was blitted back, the texture was bound as both the FBO
+     * attachment and the sampler: the GL feedback loop made the result
+     * undefined (garbage or a solid block).  putimage() has guarded this
+     * since long ago; a sub-rect blit is the same case and must read
+     * through a copy as well. */
+    if (g_gx_target && g_gx_target->fbo == realSrc->fbo) {
+        memset(&copy, 0, sizeof(copy));
+        gxGetImageFrom(&copy, realSrc->fbo, realSrc->width, realSrc->height,
+                       0, 0, realSrc->width, realSrc->height);
+        if (!gxImageOk(&copy)) return;
+        copy.logW = (realSrc->logW > 0) ? realSrc->logW : realSrc->width;
+        copy.logH = (realSrc->logH > 0) ? realSrc->logH : realSrc->height;
+        realSrc = &copy;
+    }
     if (sx < 0) sx = 0;
     if (sy < 0) sy = 0;
-    if (sw > src->width  - sx) sw = src->width  - sx;
-    if (sh > src->height - sy) sh = src->height - sy;
-    if (sw < 1 || sh < 1) return;
-    u0 = (float)sx / (float)src->width;
-    u1 = (float)(sx + sw) / (float)src->width;
-    v0 = 1.f - (float)sy / (float)src->height;
-    v1 = 1.f - (float)(sy + sh) / (float)src->height;
+    if (sx >= realSrc->width || sy >= realSrc->height) {
+        if (realSrc != src) gxImageDestroy(&copy);
+        return;
+    }
+    if (sw > realSrc->width  - sx) sw = realSrc->width  - sx;
+    if (sh > realSrc->height - sy) sh = realSrc->height - sy;
+    if (sw < 1 || sh < 1) {
+        if (realSrc != src) gxImageDestroy(&copy);
+        return;
+    }
+    u0 = (float)sx / (float)realSrc->width;
+    u1 = (float)(sx + sw) / (float)realSrc->width;
+    v0 = 1.f - (float)sy / (float)realSrc->height;
+    v1 = 1.f - (float)(sy + sh) / (float)realSrc->height;
     gxSetRop(R2_COPYPEN);
-    gxSetTex(src->tex, 2);
+    gxSetTex(realSrc->tex, 2);
     gxQuadTex((float)dx, (float)dy, (float)(dx + dw), (float)(dy + dh),
               u0, v0, u1, v1, WHITE);
     gxSetRop(g_gx_rop2);
     gxCheckFlush();
+    if (realSrc != src) gxImageDestroy(&copy);
 }
 static void putimagesub(double dx, double dy, double dw, double dh,
                         const IMAGE* img, int sx, int sy, int sw, int sh) {

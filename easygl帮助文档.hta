@@ -4128,7 +4128,7 @@ var DATA = [
     "ret": "返回缓冲区首地址，每像素一个 DWORD（0x00BBGGRR）。",
     "remarks": [
       "<b>慎用</b>：返回的是<b>设备像素</b>数组，行宽为「宽度 × 高 DPI 系数」而非逻辑宽度，用逻辑宽度计算行距会导致图像错位撕裂。",
-      "每次调用涉及 GPU 回读，性能开销大。做逐像素效果建议改用「小尺寸 IMAGE + <a href='putimage.htm'>putimage</a> 拉伸」，把放大交给 GPU。",
+      "每次调用涉及 GPU 回读，性能开销大。做逐像素效果建议改用「小尺寸 IMAGE + <a href='putimagesub.htm'>putimagesub</a>」，源矩形取小图全尺寸、目标尺寸写大，把放大交给 GPU；<a href='putimage.htm'>putimage</a> 的七/八参形式不能拉伸。",
       "若会覆写每一个像素，可用 <a href='setimagebuffermode.htm'>setimagebuffermode</a>(GX_IMGBUF_DISCARD) 跳过回读以提速。注意此时未覆写区域内容是不确定的。"
     ]
   },
@@ -4974,7 +4974,7 @@ var DATA = [
       ],
       [
         "dstWidth",
-        "绘制宽度。该参数即拉伸后的尺寸。"
+        "绘制宽度。七/八参形式下同时也是读取的源矩形宽度。"
       ],
       [
         "dstHeight",
@@ -4999,7 +4999,7 @@ var DATA = [
     ],
     "ret": "无",
     "remarks": [
-      "7/8 参形式的 dstWidth/dstHeight 是<b>绘制尺寸</b>而非裁剪尺寸，源矩形由 srcX/srcY 指定，这是实现拉伸贴图的主要方式。",
+      "7/8 参形式的 dstWidth/dstHeight <b>既是绘制尺寸，也是源矩形的尺寸</b>：源矩形从 srcX/srcY 起读 dstWidth × dstHeight 个像素，再画成同样大小。这是一比一取块，<b>不能拉伸</b>。要把一块图拉伸到另一个尺寸，用 <a href='putimagesub.htm'>putimagesub</a>。",
       "需要平滑缩放时配合 <a href='setimagefilter.htm'>setimagefilter</a>(true)。",
       "dwRop 是<b>三元光栅操作码</b>。本库支持其中 11 种，其余会静默退化成 SRCCOPY，详见 <a href='三元光栅操作.htm'>三元光栅操作</a>。"
     ]
@@ -5328,6 +5328,89 @@ var DATA = [
     "ret": "无",
     "remarks": [
       "开启后拉伸平滑；关闭保留硬边，适合像素风格。本库专有。"
+    ]
+  },
+  {
+    "name": "putimagesub",
+    "cat": "图像处理相关函数",
+    "sub": "标量图片",
+    "sig": [
+      "void putimagesub(double dx, double dy, double dw, double dh,",
+      "                 const IMAGE* pImg, int srcX, int srcY, int srcW, int srcH);"
+    ],
+    "brief": "把源图的一块矩形按给定尺寸画到当前设备。",
+    "params": [
+      [
+        "dx",
+        "目标位置 x，支持小数。"
+      ],
+      [
+        "dy",
+        "目标位置 y，支持小数。"
+      ],
+      [
+        "dw",
+        "绘制宽度。该参数即拉伸后的尺寸。"
+      ],
+      [
+        "dh",
+        "绘制高度。"
+      ],
+      [
+        "pImg",
+        "源图像。"
+      ],
+      [
+        "srcX",
+        "源矩形左部 x。"
+      ],
+      [
+        "srcY",
+        "源矩形顶部 y。"
+      ],
+      [
+        "srcW",
+        "源矩形宽度，按像素计。"
+      ],
+      [
+        "srcH",
+        "源矩形高度，按像素计。"
+      ]
+    ],
+    "ret": "无",
+    "remarks": [
+      "与 <a href='putimage.htm'>putimage</a> 的七/八参形式不同，srcW / srcH 是<b>源矩形尺寸</b>，dw / dh 是<b>绘制尺寸</b>，两者独立：读一块 128 像素的图集格，画成 40 个单位宽，就传 srcW = 128、dw = 40。",
+      "源矩形会被裁到图像范围内，目标尺寸不会被裁；dw / dh 必须大于 0，源矩形裁完后不足 1 像素则什么也不画。",
+      "需要与 SetWorkingImage(pImg) 选中的是同一张图时，会先拷贝再画，避免把一张纹理同时当作渲染目标和采样源。",
+      "需要平滑缩放时配合 <a href='setimagefilter.htm'>setimagefilter</a>(true)。本库专有。"
+    ]
+  },
+  {
+    "name": "putimagef",
+    "cat": "图像处理相关函数",
+    "sub": "标量图片",
+    "sig": [
+      "void putimagef(double dx, double dy, const IMAGE* pImg);"
+    ],
+    "brief": "以小数坐标把整张图像画到当前设备。",
+    "params": [
+      [
+        "dx",
+        "目标位置 x，支持小数。"
+      ],
+      [
+        "dy",
+        "目标位置 y，支持小数。"
+      ],
+      [
+        "pImg",
+        "源图像。"
+      ]
+    ],
+    "ret": "无",
+    "remarks": [
+      "与 <a href='putimage.htm'>putimage</a> 的三参形式走同一条路径（整张图、整张纹理、原尺寸），只是原点可以是小数：相邻两张图按 x = 100.6 和 x = 172.6 摆放时不会出现一像素的缝或重叠。",
+      "绘制尺寸取自 IMAGE 的 logical size（logW / logH），而不是像素尺寸；源图由 getimage() 在缩放画布上取得时两者不同。本库专有。"
     ]
   },
   {
@@ -7970,7 +8053,7 @@ var DATA = [
       "<table class='t'><thead><tr><th>变量</th><th>作用</th></tr></thead><tbody><tr class='head'><td>GALLIUM_DRIVER</td><td>指定后端：d3d12 / zink / llvmpipe / softpipe</td></tr><tr><td>LIBGL_ALWAYS_SOFTWARE</td><td>设为 1 强制走软件渲染，绕开 GPU 后端</td></tr><tr><td>MESA_GL_VERSION_OVERRIDE</td><td>改写上报的版本号，如 3.3COMPAT</td></tr><tr><td>LP_NUM_THREADS</td><td>llvmpipe 使用的线程数</td></tr></tbody></table>",
       "<h3 style='margin:14px 0 6px;color:#10307a;'>性能预期</h3>",
       "翻译型后端（GLonD3D12 / zink）多一道转换，通常明显慢于原生驱动；llvmpipe 是纯 CPU 光栅化，受内存带宽限制，和你的程序抢 CPU。",
-      "本库是 2D 库，但有几处很吃填充率——渐变、<a href='putimage.htm'>putimage</a> 大幅拉伸、以及<a href='setpostshader.htm'>后处理着色器</a>（全屏逐像素）。这些在真 GPU 上很轻，在 llvmpipe 上就是 CPU 逐像素算几百万个点。640×480 画几个圆没问题，全屏跑后处理大概率掉到个位数帧率。",
+      "本库是 2D 库，但有几处很吃填充率——渐变、<a href='putimagesub.htm'>putimagesub</a> 大幅拉伸、以及<a href='setpostshader.htm'>后处理着色器</a>（全屏逐像素）。这些在真 GPU 上很轻，在 llvmpipe 上就是 CPU 逐像素算几百万个点。640×480 画几个圆没问题，全屏跑后处理大概率掉到个位数帧率。",
       "反过来，如果你的瓶颈在 CPU 侧（每帧要生成大量顶点、频繁切换状态），换驱动一点用也没有——那部分不归 Mesa 管。",
       "<h3 style='margin:14px 0 6px;color:#10307a;'>在基本渲染驱动环境下</h3>",
       "如果系统正处在上一页说的基本渲染驱动状态，Mesa 的 GLonD3D12 会试图去用那个软件 D3D12。社区反馈这条路 bug 较多，表现是不稳定或反而更慢；这种情况下更可靠的是强制软件渲染：",
